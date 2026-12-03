@@ -17,6 +17,7 @@
 #include "Viewport/ViewportTargetIndexer.h"
 #include "Components/PrimitiveComponent.h"
 
+
 // Framing Helpers
 
 namespace ViewportFraming
@@ -616,8 +617,8 @@ namespace ViewportFraming
 		}
 	}
 
-	/** The most of the screen the item can fill: the best screen fill over every candidate view, each fitted to the box. */
-	static double GetBestFill(const FBox& Box, const FRotator& Preferred, float FocusPitch, float MaxPitch, const FLens& Lens)
+	/** The most of the screen the item can fill: the best screen fill over every candidate view, each framed tightly. */
+	static double GetBestFill(const TArray<FVector>& Points, const FVector& Pivot, const FRotator& Preferred, float FocusPitch, float MaxPitch, const FLens& Lens)
 	{
 		TArray<FCandidateView> Views;
 		GetCandidateViews(Preferred, FocusPitch, MaxPitch, Views);
@@ -625,17 +626,20 @@ namespace ViewportFraming
 		double BestFill = 0.0;
 		for (const FCandidateView& View : Views)
 		{
-			BestFill = FMath::Max(BestFill, GetScreenFill(Box, View.Rotation, GetFitDistance(Box, View.Rotation, Lens), Lens));
+			const FFraming Framing = GetFraming(Points, Pivot, View.Rotation, Lens);
+			const FVector Location = Framing.Target - View.Rotation.Vector() * Framing.Distance;
+			BestFill = FMath::Max(BestFill, GetScreenFill(Points, Location, View.Rotation, Lens));
 		}
 		return BestFill;
 	}
 
-	static FViewportCameraPose MakePose(const FViewportCameraPose& Base, const FVector& Centre, const FRotator& Rotation, double Distance)
+	/** Camera Distance back from Target along Rotation, looking at Target. */
+	static FViewportCameraPose MakePose(const FViewportCameraPose& Base, const FVector& Target, const FRotator& Rotation, double Distance)
 	{
 		FViewportCameraPose Pose = Base;
 		Pose.Rotation = Rotation;
-		Pose.Location = Centre - Rotation.Vector() * Distance;
-		Pose.LookAt = Centre;
+		Pose.Location = Target - Rotation.Vector() * Distance;
+		Pose.LookAt = Target;
 		return Pose;
 	}
 }
