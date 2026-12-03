@@ -65,7 +65,7 @@ void UViewportInteractionLibrary::BindBranches(TSharedRef<FPhraseTree> PhraseTre
 
 				MakeShared<FPhraseNode>(TEXT("FRAME"),
 					TPhraseNodeArray{
-						MakeShared<FPhraseEventNode>(CreateParseDelegate(this, &UViewportInteractionLibrary::FrameSelection))
+						MakeShared<FPhraseEventNode>(CreateParseDelegate(this, &UViewportInteractionLibrary::FrameOverview))
 					}),
 
 				MakeShared<FPhraseNode>(TEXT("ORBIT"),
@@ -200,11 +200,11 @@ void UViewportInteractionLibrary::CameraBack(FParseRecord& Record)
 	}
 }
 
-void UViewportInteractionLibrary::FrameSelection(FParseRecord& Record)
+void UViewportInteractionLibrary::FrameOverview(FParseRecord& Record)
 {
 	if (TSharedPtr<FAccessionViewportNavigator> Navigator = GetViewportNavigator())
 	{
-		Navigator->FrameSelection();
+		Navigator->FrameOverview();
 	}
 }
 

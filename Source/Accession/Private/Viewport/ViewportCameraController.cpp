@@ -14,6 +14,8 @@
 #include "Components/InstancedStaticMeshComponent.h"
 #include "Engine/StaticMesh.h"
 #include "GameFramework/Volume.h"
+#include "Viewport/ViewportTargetIndexer.h"
+#include "Components/PrimitiveComponent.h"
 
 // Framing Helpers
 
@@ -27,6 +29,13 @@ namespace ViewportFraming
 
 	/** Radius of the sphere swept along the camera path, so the camera never hugs a wall or squeezes through a gap. */
 	static constexpr double CameraProbeRadius = 12.0;
+
+	/**
+	 * View ranking, in degrees of turning: the cost of a view where the item fills none of what it fills in the best view
+	 * (scaled by Framing Fill Preference), and the cost of moving the camera one framing distance.
+	 */
+	static constexpr double FillCostDegrees = 120.0;
+	static constexpr double MoveCostDegrees = 15.0;
 
 	/** Mesh bounds used as occluders are shrunk by this, as meshes rarely fill their box (e.g. a tree's canopy). */
 	static constexpr double MeshBoundsScale = 0.8;
@@ -82,19 +91,131 @@ namespace ViewportFraming
 		return Distance;
 	}
 
-	/**
-	 * Distance back from the box centre (along Rotation) at which all 8 corners of the box fit inside the view.
-	 * Exact for the box, so long thin items are framed tightly instead of by their bounding sphere.
-	 * Camera at Centre - Forward * D sees a corner at depth (D + X); it is inside the view when |Y| <= TanH * (D + X) and |Z| <= TanV * (D + X).
-	 */
-	static double GetFitDistance(const FBox& Box, const FRotator& Rotation, const FLens& Lens)
+	/** Most parts used to describe a shape; beyond this only the largest are kept, which still define its outline. */
+	static constexpr int32 MaxFramingParts = 512;
+
+	static void AddBoxCorners(const FBox& Box, TArray<FVector>& OutPoints)
 	{
-		double Distance = GetNearDistance(Box, Rotation);
-		ForEachCornerInView(Box, Rotation, [&Distance, &Lens](double X, double Y, double Z)
-			{
-				Distance = FMath::Max(Distance, FMath::Abs(Y) / Lens.TanHalfH - X);
-				Distance = FMath::Max(Distance, FMath::Abs(Z) / Lens.TanHalfV - X); });
-		return Distance;
+		for (int32 Corner = 0; Corner < 8; ++Corner)
+		{
+			OutPoints.Add(FVector(
+				(Corner & 1) ? Box.Max.X : Box.Min.X,
+				(Corner & 2) ? Box.Max.Y : Box.Min.Y,
+				(Corner & 4) ? Box.Max.Z : Box.Min.Z));
+		}
+	}
+
+	/**
+	 * Points describing the shape to frame: the corners of each visible part of the target actors, clipped to Box
+	 * (a chunk clips a large floor to its cell). Framing these instead of the one box around everything means its empty
+	 * corners, and actors with nothing visible (lights, Player Start, volumes), don't push the camera back.
+	 * Falls back to Box's corners when the actors have no visible parts.
+	 */
+	static void GatherFramingPoints(const FBox& Box, const TArray<const AActor*>& TargetActors, TArray<FVector>& OutPoints)
+	{
+		TArray<FBox> Parts;
+		for (const AActor* Actor : TargetActors)
+		{
+			if (!::IsValid(Actor) || Actor->IsA<AVolume>())
+				continue;
+
+			Actor->ForEachComponent<UPrimitiveComponent>(/*bIncludeFromChildActors*/ true, [&](const UPrimitiveComponent* Component)
+				{
+					if (!FViewportTargetIndexer::IsVisibleGeometry(Component))
+						return;
+
+					const FBox Part = Component->Bounds.GetBox().Overlap(Box);
+					if (Part.IsValid)
+						Parts.Add(Part); });
+		}
+
+		if (Parts.Num() > MaxFramingParts)
+		{
+			Parts.Sort([](const FBox& A, const FBox& B)
+				{ return A.GetExtent().SizeSquared() > B.GetExtent().SizeSquared(); });
+			Parts.SetNum(MaxFramingParts);
+		}
+
+		for (const FBox& Part : Parts)
+		{
+			AddBoxCorners(Part, OutPoints);
+		}
+
+		if (OutPoints.IsEmpty())
+		{
+			AddBoxCorners(Box, OutPoints);
+		}
+	}
+
+	/** A camera framing for one view direction: the point it looks through, and how far back from it the camera sits. */
+	struct FFraming
+	{
+		FVector Target = FVector::ZeroVector;
+		double Distance = 0.0;
+	};
+
+	/**
+	 * The closest framing of the points looking along Rotation, with the camera also shifted sideways and up / down so the
+	 * points sit centred in the view. Exact: in view space (X forward, Y right, Z up, relative to Pivot) a point is in
+	 * view when |Y - S| <= TanH * (D + X). The smallest D over the shift S is (A + B) / 2 at S = TanH * (A - B) / 2, with
+	 * A = max(Y / TanH - X) and B = max(-Y / TanH - X); likewise vertically. The larger of the two distances wins.
+	 */
+	static FFraming GetFraming(const TArray<FVector>& Points, const FVector& Pivot, const FRotator& Rotation, const FLens& Lens)
+	{
+		const FRotationMatrix Basis(Rotation);
+		const FVector Forward = Basis.GetUnitAxis(EAxis::X);
+		const FVector Right = Basis.GetUnitAxis(EAxis::Y);
+		const FVector Up = Basis.GetUnitAxis(EAxis::Z);
+
+		const double Lowest = -TNumericLimits<double>::Max();
+		double A = Lowest, B = Lowest, C = Lowest, E = Lowest;
+		double Near = NearMargin;
+
+		for (const FVector& Point : Points)
+		{
+			const FVector Offset = Point - Pivot;
+			const double X = FVector::DotProduct(Offset, Forward);
+			const double Y = FVector::DotProduct(Offset, Right);
+			const double Z = FVector::DotProduct(Offset, Up);
+
+			A = FMath::Max(A, Y / Lens.TanHalfH - X);
+			B = FMath::Max(B, -Y / Lens.TanHalfH - X);
+			C = FMath::Max(C, Z / Lens.TanHalfV - X);
+			E = FMath::Max(E, -Z / Lens.TanHalfV - X);
+			Near = FMath::Max(Near, NearMargin - X);
+		}
+
+		FFraming Framing;
+		if (Points.IsEmpty())
+		{
+			Framing.Target = Pivot;
+			Framing.Distance = NearMargin;
+			return Framing;
+		}
+
+		Framing.Distance = FMath::Max3((A + B) * 0.5, (C + E) * 0.5, Near);
+		Framing.Target = Pivot + Right * (Lens.TanHalfH * (A - B) * 0.5) + Up * (Lens.TanHalfV * (C - E) * 0.5);
+		return Framing;
+	}
+
+	/** True if every point is in front of a camera at Location looking along Rotation, and inside its view. */
+	static bool IsAllInView(const TArray<FVector>& Points, const FVector& Location, const FRotator& Rotation, const FLens& Lens)
+	{
+		const FRotationMatrix Basis(Rotation);
+		const FVector Forward = Basis.GetUnitAxis(EAxis::X);
+		const FVector Right = Basis.GetUnitAxis(EAxis::Y);
+		const FVector Up = Basis.GetUnitAxis(EAxis::Z);
+
+		for (const FVector& Point : Points)
+		{
+			const FVector Offset = Point - Location;
+			const double Depth = FVector::DotProduct(Offset, Forward);
+			if (Depth < NearMargin ||
+				FMath::Abs(FVector::DotProduct(Offset, Right)) > Lens.TanHalfH * Depth ||
+				FMath::Abs(FVector::DotProduct(Offset, Up)) > Lens.TanHalfV * Depth)
+				return false;
+		}
+		return true;
 	}
 
 	/** Points on the item tested for line of sight: centre, top, and the middle of each side. Bottom is skipped, as it usually rests on the floor. */
@@ -362,51 +483,151 @@ namespace ViewportFraming
 		TArray<FMeshOccluder> MeshOccluders;
 	};
 
-	/**
-	 * Orientations to try, closest to the direct approach first, to keep the user oriented.
-	 * Alternative pitches are fixed angles around FocusPitch, never offsets from the current pitch,
-	 * so repeated focuses cannot drift towards a top-down or upward view.
-	 */
-	static void GetCandidateRotations(const FRotator& Preferred, float FocusPitch, float MaxPitch, TArray<FRotator>& OutRotations)
+	/** Area of the convex hull of a set of 2D points (Andrew's monotone chain, then the shoelace formula). */
+	static double ConvexHullArea(TArray<FVector2D> Points)
 	{
-		struct FOffset
-		{
-			double Yaw, Pitch, Cost;
-		};
+		if (Points.Num() < 3)
+			return 0.0;
 
+		Points.Sort([](const FVector2D& A, const FVector2D& B)
+			{ return A.X < B.X || (A.X == B.X && A.Y < B.Y); });
+
+		auto Cross = [](const FVector2D& O, const FVector2D& A, const FVector2D& B)
+			{
+				return (A.X - O.X) * (B.Y - O.Y) - (A.Y - O.Y) * (B.X - O.X);
+			};
+
+		TArray<FVector2D> Hull;
+		Hull.SetNum(Points.Num() * 2);
+		int32 Count = 0;
+
+		for (int32 i = 0; i < Points.Num(); ++i)
+		{
+			while (Count >= 2 && Cross(Hull[Count - 2], Hull[Count - 1], Points[i]) <= 0.0)
+				--Count;
+			Hull[Count++] = Points[i];
+		}
+
+		for (int32 i = Points.Num() - 2, Lower = Count + 1; i >= 0; --i)
+		{
+			while (Count >= Lower && Cross(Hull[Count - 2], Hull[Count - 1], Points[i]) <= 0.0)
+				--Count;
+			Hull[Count++] = Points[i];
+		}
+
+		double Area = 0.0;
+		for (int32 i = 0; i < Count - 1; ++i)
+		{
+			Area += Hull[i].X * Hull[i + 1].Y - Hull[i + 1].X * Hull[i].Y;
+		}
+		return FMath::Abs(Area) * 0.5;
+	}
+
+	/**
+	 * Fraction of the view (0 - 1) the shape covers, seen from a camera at Location looking along Rotation: the area
+	 * of the outline (convex hull) of its projected points. Unlike distance alone, this tells a long item seen side-on
+	 * (spanning the width) from the same item seen end-on or diagonally (a thin strip with empty corners).
+	 */
+	static double GetScreenFill(const TArray<FVector>& Points, const FVector& Location, const FRotator& Rotation, const FLens& Lens)
+	{
+		const FRotationMatrix Basis(Rotation);
+		const FVector Forward = Basis.GetUnitAxis(EAxis::X);
+		const FVector Right = Basis.GetUnitAxis(EAxis::Y);
+		const FVector Up = Basis.GetUnitAxis(EAxis::Z);
+
+		TArray<FVector2D> Projected;
+		Projected.Reserve(Points.Num());
+
+		for (const FVector& Point : Points)
+		{
+			// View space to normalised screen coordinates (-1 to 1 across the view).
+			const FVector Offset = Point - Location;
+			const double Depth = FMath::Max(FVector::DotProduct(Offset, Forward), 1.0);
+			Projected.Add(FVector2D(
+				FVector::DotProduct(Offset, Right) / (Depth * Lens.TanHalfH),
+				FVector::DotProduct(Offset, Up) / (Depth * Lens.TanHalfV)));
+		}
+
+		// The view is 2 x 2 in normalised coordinates.
+		return ConvexHullArea(MoveTemp(Projected)) / 4.0;
+	}
+
+	/** A possible camera view of the item, and how it ranks. */
+	struct FCandidateView
+	{
+		FRotator Rotation;
+
+		/** Degrees of turning away from the current direction (pitch changes weighted, see GetCandidateViews). */
+		double TurnCost = 0.0;
+
+		/** Framing, screen fill and resulting pose, filled in by FindClearFraming. */
+		FFraming Framing;
+		double Fill = 0.0;
+		FViewportCameraPose Pose;
+
+		double Cost = 0.0;
+	};
+
+	/**
+	 * Views to consider: yaws around the current direction, plus views square-on to the item's (axis aligned) box,
+	 * which make long items span the width of the screen. Alternative pitches are fixed angles around FocusPitch, never
+	 * offsets from the current pitch, so repeated focuses cannot drift towards a top-down or upward view.
+	 */
+	static void GetCandidateViews(const FRotator& Preferred, float FocusPitch, float MaxPitch, TArray<FCandidateView>& OutViews)
+	{
 		static const double YawOffsets[] = { 0.0, 30.0, -30.0, 60.0, -60.0, 90.0, -90.0, 135.0, -135.0, 180.0 };
+		static const double AxisYaws[] = { 0.0, 90.0, 180.0, -90.0 };
+
+		TArray<double> Yaws;
+		for (const double Offset : YawOffsets)
+		{
+			Yaws.Add(FRotator::NormalizeAxis(Preferred.Yaw + Offset));
+		}
+		for (const double AxisYaw : AxisYaws)
+		{
+			if (!Yaws.ContainsByPredicate([AxisYaw](double Yaw)
+				{ return FMath::Abs(FRotator::NormalizeAxis(Yaw - AxisYaw)) < 1.0; }))
+			{
+				Yaws.Add(AxisYaw);
+			}
+		}
 
 		// Negative pitch looks down, i.e. raises the camera, which clears most low occluders (furniture, walls, foliage).
 		const double Pitches[] = { Preferred.Pitch, FocusPitch - 20.0, FocusPitch - 40.0, FocusPitch + 15.0 };
 
-		TArray<FOffset> Offsets;
-		for (const double Yaw : YawOffsets)
+		for (const double Yaw : Yaws)
 		{
 			for (const double Pitch : Pitches)
 			{
+				FCandidateView View;
+				View.Rotation = FRotator(FMath::Clamp<double>(Pitch, -MaxPitch, MaxPitch), Yaw, 0.0);
+
+				if (OutViews.ContainsByPredicate([&View](const FCandidateView& Existing)
+					{ return Existing.Rotation.Equals(View.Rotation, 1.0); }))
+					continue;
+
 				// Looking further down is preferred over swinging round, looking up from below is the last resort.
-				const double Delta = Pitch - Preferred.Pitch;
-				const double PitchCost = Delta <= 0.0 ? FMath::Abs(Delta) * 0.75 : Delta * 2.0;
-				Offsets.Add({ Yaw, Pitch, FMath::Abs(Yaw) + PitchCost });
+				const double PitchDelta = View.Rotation.Pitch - Preferred.Pitch;
+				const double PitchCost = PitchDelta <= 0.0 ? FMath::Abs(PitchDelta) * 0.75 : PitchDelta * 2.0;
+
+				View.TurnCost = FMath::Abs(FRotator::NormalizeAxis(Yaw - Preferred.Yaw)) + PitchCost;
+				OutViews.Add(View);
 			}
 		}
+	}
 
-		Offsets.StableSort([](const FOffset& A, const FOffset& B)
-			{ return A.Cost < B.Cost; });
+	/** The most of the screen the item can fill: the best screen fill over every candidate view, each fitted to the box. */
+	static double GetBestFill(const FBox& Box, const FRotator& Preferred, float FocusPitch, float MaxPitch, const FLens& Lens)
+	{
+		TArray<FCandidateView> Views;
+		GetCandidateViews(Preferred, FocusPitch, MaxPitch, Views);
 
-		for (const FOffset& Offset : Offsets)
+		double BestFill = 0.0;
+		for (const FCandidateView& View : Views)
 		{
-			FRotator Rotation = Preferred;
-			Rotation.Yaw = FRotator::NormalizeAxis(Rotation.Yaw + Offset.Yaw);
-			Rotation.Pitch = FMath::Clamp<double>(Offset.Pitch, -MaxPitch, MaxPitch);
-			Rotation.Roll = 0.0;
-
-			if (!OutRotations.ContainsByPredicate([&Rotation](const FRotator& Existing)
-				{ return Existing.Equals(Rotation, 1.0); }))
-			{
-				OutRotations.Add(Rotation);
-			}
+			BestFill = FMath::Max(BestFill, GetScreenFill(Box, View.Rotation, GetFitDistance(Box, View.Rotation, Lens), Lens));
 		}
+		return BestFill;
 	}
 
 	static FViewportCameraPose MakePose(const FViewportCameraPose& Base, const FVector& Centre, const FRotator& Rotation, double Distance)
@@ -464,7 +685,7 @@ FViewportCameraPose FViewportCameraPose::Blend(const FViewportCameraPose& From, 
 
 // FViewportCameraController
 
-void FViewportCameraController::FocusOnBox(FEditorViewportClient* Client, const FBox& Box, const TArray<const AActor*>& TargetActors)
+void FViewportCameraController::FocusOnBox(FEditorViewportClient* Client, const FBox& Box, const TArray<const AActor*>& TargetActors, TOptional<float> PitchOverride)
 {
 	if (!Client || !Box.IsValid)
 		return;
@@ -486,6 +707,10 @@ void FViewportCameraController::FocusOnBox(FEditorViewportClient* Client, const 
 	const FVector Centre = Box.GetCenter();
 	const ViewportFraming::FLens Lens = ViewportFraming::GetLens(Client, Settings->FramingPadding);
 
+	// The shape to frame: the corners of each visible part, rather than the one box around everything.
+	TArray<FVector> Points;
+	ViewportFraming::GatherFramingPoints(Box, TargetActors, Points);
+
 	// Preferred view: approach from the current direction (yaw), so the user keeps their sense of direction.
 	// If the camera is inside the item, keep facing the same way.
 	const FVector ToTarget = Centre - Current.Location;
@@ -493,20 +718,68 @@ void FViewportCameraController::FocusOnBox(FEditorViewportClient* Client, const 
 
 	// Pitch stays near a steady eye level instead of following the camera, otherwise a focus that had to raise
 	// the camera (to see over something) makes the next one start higher, drifting towards a top-down view.
-	Preferred.Pitch = FMath::Clamp<double>(
-		FMath::Clamp<double>(Preferred.Pitch,
+	// Views of an area (e.g. a chunk) pass their own pitch instead, looking further down to show the layout.
+	const double BasePitch = PitchOverride.IsSet()
+		? double(PitchOverride.GetValue())
+		: FMath::Clamp<double>(Preferred.Pitch,
 			Settings->FocusPitch - Settings->FocusPitchTolerance,
-			Settings->FocusPitch + Settings->FocusPitchTolerance),
-		-Settings->MaxPitch, Settings->MaxPitch);
+			Settings->FocusPitch + Settings->FocusPitchTolerance);
+
+	Preferred.Pitch = FMath::Clamp<double>(BasePitch, -Settings->MaxPitch, Settings->MaxPitch);
 	Preferred.Roll = 0.0;
 
-	FViewportCameraPose Target = ViewportFraming::MakePose(
-		Current, Centre, Preferred, ViewportFraming::GetFitDistance(Box, Preferred, Lens));
-
 	UWorld* World = Client->GetWorld();
-	if (Settings->bEnsureLineOfSight && World)
+
+	// Turn only: if, from where the camera already is, facing the item shows all of it, nothing is in the way, and it
+	// appears nearly as large as the best framing would make it, don't move. Screen fill covers size and angle at once:
+	// a small item nearby, or a wide flat one already seen face-on, just needs a turn; a distant item, or a flat one seen
+	// edge-on (a thin sliver), needs the camera to move. Views of an area always reframe.
+	if (World && !PitchOverride.IsSet() && Settings->RotateOnlyMinSize < 1.f)
 	{
-		Target = FindClearFraming(World, Box, Preferred, Lens, TargetActors, Target);
+		const FVector ToCentre = Centre - Current.Location;
+		const double Distance = ToCentre.Size();
+
+		FRotator Facing = ToCentre.Rotation();
+		Facing.Roll = 0.0;
+
+		// The whole item has to be in view from here (no margin needed).
+		if (FMath::Abs(Facing.Pitch) <= Settings->MaxPitch &&
+			ViewportFraming::IsAllInView(Points, Current.Location, Facing, ViewportFraming::GetLens(Client, 1.0)))
+		{
+			const double FillHere = ViewportFraming::GetScreenFill(Points, Current.Location, Facing, Lens);
+			const double BestFill = ViewportFraming::GetBestFill(Points, Centre, Preferred, Settings->FocusPitch, Settings->MaxPitch, Lens);
+
+			// Fill is an area, so it falls with the square of distance; its square root compares apparent size.
+			const double RelativeSize = BestFill > 0.0 ? FMath::Sqrt(FillHere / BestFill) : 0.0;
+
+			if (RelativeSize >= Settings->RotateOnlyMinSize)
+			{
+				TArray<FVector> Samples;
+				ViewportFraming::GetSamplePoints(Box, Samples);
+
+				const ViewportFraming::FLineOfSight LineOfSight(World, Box, TargetActors, Distance + Box.GetExtent().Size());
+				if (LineOfSight.CountVisibleSamples(Samples, Current.Location) == Samples.Num())
+				{
+					FViewportCameraPose Target = Current;
+					Target.Rotation = Facing;
+					Target.LookAt = Centre;
+
+					UE_LOG(LogAccession, Log, TEXT("ViewportCamera: Turned To Face Item Without Moving (Fills %.0f%% Of Screen, Appears %.0f%% Of Best Size)."),
+						FillHere * 100.0, RelativeSize * 100.0);
+
+					TransitionTo(Client, Target);
+					return;
+				}
+			}
+		}
+	}
+
+	const ViewportFraming::FFraming DirectFraming = ViewportFraming::GetFraming(Points, Centre, Preferred, Lens);
+	FViewportCameraPose Target = ViewportFraming::MakePose(Current, DirectFraming.Target, Preferred, DirectFraming.Distance);
+
+	if (World)
+	{
+		Target = FindClearFraming(World, Box, Points, Preferred, Lens, TargetActors, Target, Current.Location);
 	}
 
 	TransitionTo(Client, Target);
@@ -515,10 +788,12 @@ void FViewportCameraController::FocusOnBox(FEditorViewportClient* Client, const 
 FViewportCameraPose FViewportCameraController::FindClearFraming(
 	UWorld* World,
 	const FBox& Box,
+	const TArray<FVector>& Points,
 	const FRotator& Preferred,
 	const ViewportFraming::FLens& Lens,
 	const TArray<const AActor*>& TargetActors,
-	const FViewportCameraPose& DirectPose) const
+	const FViewportCameraPose& DirectPose,
+	const FVector& CurrentLocation) const
 {
 	using namespace ViewportFraming;
 
@@ -528,37 +803,57 @@ FViewportCameraPose FViewportCameraController::FindClearFraming(
 	TArray<FVector> Samples;
 	GetSamplePoints(Box, Samples);
 
-	TArray<FRotator> Rotations;
-	GetCandidateRotations(Preferred, Settings->FocusPitch, Settings->MaxPitch, Rotations);
+	TArray<FCandidateView> Views;
+	GetCandidateViews(Preferred, Settings->FocusPitch, Settings->MaxPitch, Views);
 
-	// Every candidate framing, fitted to the box, in order of preference.
-	TArray<FViewportCameraPose> Poses;
+	// Frame every view tightly on the shape, and measure how much of the screen the item fills from there.
+	double BestDistance = TNumericLimits<double>::Max();
+	double BestFill = 0.0;
 	double SearchRadius = 0.0;
-	for (const FRotator& Rotation : Rotations)
+
+	for (FCandidateView& View : Views)
 	{
-		const double Distance = GetFitDistance(Box, Rotation, Lens);
-		Poses.Add(MakePose(DirectPose, Centre, Rotation, Distance));
-		SearchRadius = FMath::Max(SearchRadius, Distance);
+		View.Framing = GetFraming(Points, Centre, View.Rotation, Lens);
+		View.Pose = MakePose(DirectPose, View.Framing.Target, View.Rotation, View.Framing.Distance);
+		View.Fill = GetScreenFill(Points, View.Pose.Location, View.Rotation, Lens);
+
+		BestDistance = FMath::Min(BestDistance, View.Framing.Distance);
+		BestFill = FMath::Max(BestFill, View.Fill);
+		SearchRadius = FMath::Max(SearchRadius, FVector::Dist(Centre, View.Pose.Location));
 	}
+
+	// Rank views, all in degrees of turning: turning away from the current direction, moving the camera,
+	// and how much less of the screen the item fills than in the best view. So a long item seen diagonally
+	// swings round to side-on, while a compact one keeps roughly the current direction.
+	const double FillWeight = FillCostDegrees * Settings->FramingFillPreference;
+
+	for (FCandidateView& View : Views)
+	{
+		const double FillCost = BestFill > 0.0 ? FillWeight * (1.0 - View.Fill / BestFill) : 0.0;
+		const double MoveCost = MoveCostDegrees * FVector::Dist(CurrentLocation, View.Pose.Location) / FMath::Max(BestDistance, 1.0);
+		View.Cost = View.TurnCost + FillCost + MoveCost;
+	}
+
+	Views.StableSort([](const FCandidateView& A, const FCandidateView& B)
+		{ return A.Cost < B.Cost; });
 
 	const FLineOfSight LineOfSight(World, Box, TargetActors, SearchRadius + Box.GetExtent().Size());
 
-	// 1. Nearest orientation with a fully clear view.
+	// 1. Best ranked view with a fully clear line of sight.
 	int32 BestIndex = INDEX_NONE;
 	int32 BestVisible = 0;
 
-	for (int32 i = 0; i < Poses.Num(); ++i)
+	for (int32 i = 0; i < Views.Num(); ++i)
 	{
-		const int32 Visible = LineOfSight.CountVisibleSamples(Samples, Poses[i].Location);
+		const int32 Visible = LineOfSight.CountVisibleSamples(Samples, Views[i].Pose.Location);
 
 		if (Visible == Samples.Num())
 		{
-			if (i > 0)
-			{
-				UE_LOG(LogAccession, Log, TEXT("ViewportCamera: Direct View Blocked, Moved Round By Yaw %.0f, Pitch %.0f."),
-					FRotator::NormalizeAxis(Rotations[i].Yaw - Preferred.Yaw), Rotations[i].Pitch - Preferred.Pitch);
-			}
-			return Poses[i];
+			UE_LOG(LogAccession, Log, TEXT("ViewportCamera: Framed From Yaw %+.0f, Pitch %+.0f, Item Fills %.0f%% Of Screen (%.0f%% Of Best)%s."),
+				FRotator::NormalizeAxis(Views[i].Rotation.Yaw - Preferred.Yaw), Views[i].Rotation.Pitch - Preferred.Pitch,
+				Views[i].Fill * 100.0, BestFill > 0.0 ? Views[i].Fill / BestFill * 100.0 : 100.0,
+				i > 0 ? TEXT(", Better Views Blocked") : TEXT(""));
+			return Views[i].Pose;
 		}
 
 		if (Visible > BestVisible)
@@ -572,7 +867,7 @@ FViewportCameraPose FViewportCameraController::FindClearFraming(
 	if (BestIndex != INDEX_NONE && BestVisible * 2 >= Samples.Num())
 	{
 		UE_LOG(LogAccession, Log, TEXT("ViewportCamera: No Fully Clear View, Using Best (%d/%d Points Visible)."), BestVisible, Samples.Num());
-		return Poses[BestIndex];
+		return Views[BestIndex].Pose;
 	}
 
 	// 3. Enclosed (e.g. an item in a room seen from outside): pull the camera in front of the nearest blocker on the direct line.

@@ -13,16 +13,29 @@
 #include "Engine/Level.h"
 #include "Engine/World.h"
 #include "CollisionQueryParams.h"
+#include "Components/ShapeComponent.h"
+#include "GameFramework/Volume.h"
 
 // FViewportTarget
 
 bool FViewportTarget::IsValid() const
 {
+	if (bChunk)
+	{
+		return Members.ContainsByPredicate([](const TWeakObjectPtr<AActor>& Member)
+			{ return Member.IsValid(); });
+	}
+
 	return Component.IsValid() || Actor.IsValid();
 }
 
 FBox FViewportTarget::GetBounds() const
 {
+	if (bChunk)
+	{
+		return ChunkBounds;
+	}
+
 	if (const UPrimitiveComponent* Comp = Component.Get())
 	{
 		return Comp->Bounds.GetBox();
@@ -45,6 +58,11 @@ FBox FViewportTarget::GetBounds() const
 
 FString FViewportTarget::GetLabel() const
 {
+	if (bChunk)
+	{
+		return FString::Printf(TEXT("Chunk (%d, %d, %d), %d Items"), Cell.X, Cell.Y, Cell.Z, Members.Num());
+	}
+
 	if (const UPrimitiveComponent* Comp = Component.Get())
 	{
 		return Comp->GetName();
@@ -58,14 +76,19 @@ FString FViewportTarget::GetLabel() const
 	return TEXT("<Invalid>");
 }
 
-FObjectKey FViewportTarget::GetKey() const
+FViewportTargetKey FViewportTarget::GetKey() const
 {
-	if (Component.IsValid())
+	FViewportTargetKey Key;
+	if (bChunk)
 	{
-		return FObjectKey(Component.Get());
+		Key.bChunk = true;
+		Key.Cell = Cell;
 	}
-
-	return FObjectKey(Actor.Get());
+	else
+	{
+		Key.Object = Component.IsValid() ? FObjectKey(Component.Get()) : FObjectKey(Actor.Get());
+	}
+	return Key;
 }
 
 // Helpers
@@ -108,7 +131,7 @@ namespace ViewportIndexerUtils
 
 // FViewportTargetIndexer
 
-void FViewportTargetIndexer::Refresh(FEditorViewportClient* Client)
+void FViewportTargetIndexer::Refresh(FEditorViewportClient* Client, bool bFull)
 {
 	// Only deleted items give their number back. Leaving the view never does.
 	PruneDestroyed();
@@ -121,24 +144,47 @@ void FViewportTargetIndexer::Refresh(FEditorViewportClient* Client)
 		{ return A.ScreenCoverage > B.ScreenCoverage; });
 
 	const int32 MaxLabels = GetDefault<UAccessionViewportSettings>()->MaxLabels;
-	if (Candidates.Num() > MaxLabels)
-	{
-		Candidates.SetNum(MaxLabels);
-	}
 
-	VisibleIndexes.Reset();
+	TArray<int32> NewVisible;
+
+	// Idle refresh (camera still): keep what is already labelled, so items right on the edge of a threshold
+	// (screen size, occlusion, the label limit) don't drop out and come back on alternate refreshes.
+	if (!bFull)
+	{
+		for (const int32 Index : VisibleIndexes)
+		{
+			const FViewportTarget* Target = IndexToTarget.Find(Index);
+			if (!Target || !Target->IsValid())
+				continue;
+
+			// Items hidden or removed from the level since the last refresh do go.
+			if (!Target->IsChunk() && !Target->Component.IsValid() && !IsIndexableActor(Target->Actor.Get()))
+				continue;
+
+			NewVisible.Add(Index);
+		}
+	}
 
 	for (const FCandidate& Candidate : Candidates)
 	{
-		const FObjectKey Key = Candidate.Target.GetKey();
+		const FViewportTargetKey Key = Candidate.Target.GetKey();
 
 		int32 Index;
 		if (const int32* Existing = TargetToIndex.Find(Key))
 		{
 			Index = *Existing;
+
+			// Keep the stored target current: a chunk's items and bounds change as items move in and out of view.
+			IndexToTarget[Index] = Candidate.Target;
+
+			if (NewVisible.Contains(Index))
+				continue;
 		}
 		else
 		{
+			if (NewVisible.Num() >= MaxLabels)
+				continue;
+
 			Index = TakeIndex();
 			IndexToTarget.Add(Index, Candidate.Target);
 			TargetToIndex.Add(Key, Index);
@@ -146,10 +192,21 @@ void FViewportTargetIndexer::Refresh(FEditorViewportClient* Client)
 			UE_LOG(LogAccession, Log, TEXT("ViewportTargetIndexer: %d -> %s"), Index, *Candidate.Target.GetLabel());
 		}
 
-		VisibleIndexes.Add(Index);
+		if (NewVisible.Num() >= MaxLabels)
+			continue;
+
+		NewVisible.Add(Index);
 	}
 
-	VisibleIndexes.Sort();
+	NewVisible.Sort();
+
+	if (NewVisible != VisibleIndexes)
+	{
+		UE_LOG(LogAccession, Verbose, TEXT("ViewportTargetIndexer: Visible Set Changed (%s Refresh, %d -> %d Labels)."),
+			bFull ? TEXT("Full") : TEXT("Idle"), VisibleIndexes.Num(), NewVisible.Num());
+	}
+
+	VisibleIndexes = MoveTemp(NewVisible);
 }
 
 void FViewportTargetIndexer::PruneDestroyed()
@@ -190,6 +247,7 @@ void FViewportTargetIndexer::Reset()
 	VisibleIndexes.Reset();
 	FreedIndexes.Reset();
 	NextIndex = FirstIndex;
+	OpenChunk.Reset();
 }
 
 FString FViewportTargetIndexer::Describe() const
@@ -212,7 +270,7 @@ const FViewportTarget* FViewportTargetIndexer::Find(int32 Index) const
 	return (Found && Found->IsValid()) ? Found : nullptr;
 }
 
-int32 FViewportTargetIndexer::FindIndex(const FObjectKey& TargetKey) const
+int32 FViewportTargetIndexer::FindIndex(const FViewportTargetKey& TargetKey) const
 {
 	const int32* Found = TargetToIndex.Find(TargetKey);
 	return Found ? *Found : INDEX_NONE;
@@ -224,6 +282,20 @@ TArray<int32> FViewportTargetIndexer::GetSortedIndexes() const
 	IndexToTarget.GetKeys(Indexes);
 	Indexes.Sort();
 	return Indexes;
+}
+
+FIntVector FViewportTargetIndexer::GetCell(const FVector& Point, double ChunkSize)
+{
+	return FIntVector(
+		FMath::FloorToInt(Point.X / ChunkSize),
+		FMath::FloorToInt(Point.Y / ChunkSize),
+		FMath::FloorToInt(Point.Z / ChunkSize));
+}
+
+FBox FViewportTargetIndexer::GetCellBox(const FIntVector& Cell, double ChunkSize)
+{
+	const FVector Min = FVector(Cell) * ChunkSize;
+	return FBox(Min, Min + FVector(ChunkSize));
 }
 
 int32 FViewportTargetIndexer::TakeIndex()
@@ -263,26 +335,24 @@ void FViewportTargetIndexer::GatherCandidates(FEditorViewportClient* Client, TAr
 	const double ViewArea = FMath::Max<double>(1.0, double(ViewRect.Width()) * double(ViewRect.Height()));
 	const FVector ViewOrigin = View->ViewMatrices.GetViewOrigin();
 
-	auto Consider = [&](const FViewportTarget& Target)
+	// Usable bounds: valid, not huge (sky spheres, landscapes, volumes), and at least partly in the view frustum.
+	auto IsInFrustum = [&](const FBox& Bounds) -> bool
 		{
-			const FBox Bounds = Target.GetBounds();
-			if (!Bounds.IsValid)
-				return;
+			return Bounds.IsValid &&
+				Bounds.GetExtent().GetMax() <= Settings->MaxTargetExtent &&
+				View->ViewFrustum.IntersectBox(Bounds.GetCenter(), Bounds.GetExtent());
+		};
 
+	// Fraction of the viewport the bounds cover, or -1 when their centre (where the label sits) is off screen.
+	auto GetScreenCoverage = [&](const FBox& Bounds) -> float
+		{
 			FVector Centre, Extent;
 			Bounds.GetCenterAndExtents(Centre, Extent);
 
-			if (Extent.GetMax() > Settings->MaxTargetExtent)
-				return;
-
-			if (!View->ViewFrustum.IntersectBox(Centre, Extent))
-				return;
-
-			// The label sits on the centre of the item, so the centre has to be on screen.
 			FVector2D CentrePixel;
 			if (!ViewportIndexerUtils::ProjectToPixel(*View, Centre, CentrePixel) ||
 				!FBox2D(FVector2D(ViewRect.Min), FVector2D(ViewRect.Max)).IsInside(CentrePixel))
-				return;
+				return -1.f;
 
 			// Approximate on-screen size from the projected bounds corners.
 			FBox2D ScreenBox(ForceInit);
@@ -301,19 +371,30 @@ void FViewportTargetIndexer::GatherCandidates(FEditorViewportClient* Client, TAr
 			}
 
 			if (!ScreenBox.bIsValid)
-				return;
+				return -1.f;
 
 			ScreenBox.Min = ScreenBox.Min.ComponentMax(FVector2D(ViewRect.Min));
 			ScreenBox.Max = ScreenBox.Max.ComponentMin(FVector2D(ViewRect.Max));
 
 			const FVector2D ScreenSize = (ScreenBox.Max - ScreenBox.Min).ComponentMax(FVector2D::ZeroVector);
-			const float Coverage = float((ScreenSize.X * ScreenSize.Y) / ViewArea);
+			return float((ScreenSize.X * ScreenSize.Y) / ViewArea);
+		};
+
+	// Adds a single item if it is big enough on screen and not hidden behind other geometry.
+	auto ConsiderItem = [&](const FViewportTarget& Target)
+		{
+			const FBox Bounds = Target.GetBounds();
+			if (!IsInFrustum(Bounds))
+				return;
+
+			const float Coverage = GetScreenCoverage(Bounds);
 			if (Coverage < Settings->MinScreenCoverage)
 				return;
 
 			if (Settings->bOcclusionTest && !Client->IsOrtho())
 			{
-				const FVector TopCentre = Centre + FVector(0.0, 0.0, Extent.Z * 0.9);
+				const FVector Centre = Bounds.GetCenter();
+				const FVector TopCentre = Centre + FVector(0.0, 0.0, Bounds.GetExtent().Z * 0.9);
 
 				if (!ViewportIndexerUtils::IsSampleVisible(World, ViewOrigin, Centre, Target) &&
 					!ViewportIndexerUtils::IsSampleVisible(World, ViewOrigin, TopCentre, Target))
@@ -325,17 +406,15 @@ void FViewportTargetIndexer::GatherCandidates(FEditorViewportClient* Client, TAr
 			Candidate.ScreenCoverage = Coverage;
 		};
 
-	const bool bPreviewWorld = World->WorldType == EWorldType::EditorPreview;
-
-	for (TActorIterator<AActor> It(World); It; ++It)
+	// Asset editors usually show a single preview actor, so its components are the useful targets.
+	if (World->WorldType == EWorldType::EditorPreview)
 	{
-		AActor* Actor = *It;
-		if (!::IsValid(Actor) || Actor->IsA<AWorldSettings>())
-			continue;
-
-		if (bPreviewWorld)
+		for (TActorIterator<AActor> It(World); It; ++It)
 		{
-			// Asset editors usually show a single preview actor, so its components are the useful targets.
+			AActor* Actor = *It;
+			if (!::IsValid(Actor) || Actor->IsA<AWorldSettings>())
+				continue;
+
 			Actor->ForEachComponent<UPrimitiveComponent>(false, [&](UPrimitiveComponent* Component)
 				{
 					if (!Component->IsRegistered() || !Component->IsVisible() || Component->IsVisualizationComponent())
@@ -344,19 +423,124 @@ void FViewportTargetIndexer::GatherCandidates(FEditorViewportClient* Client, TAr
 					FViewportTarget Target;
 					Target.Actor = Actor;
 					Target.Component = Component;
-					Consider(Target); });
-
-			continue;
+					ConsiderItem(Target); });
 		}
+		return;
+	}
 
-		if (Actor->IsHiddenEd() || !Actor->IsListedInSceneOutliner())
-			continue;
+	if (Settings->NavigationMode != EAccessionNavigationMode::Chunked)
+	{
+		for (TActorIterator<AActor> It(World); It; ++It)
+		{
+			if (IsIndexableActor(*It))
+			{
+				FViewportTarget Target;
+				Target.Actor = *It;
+				ConsiderItem(Target);
+			}
+		}
+		return;
+	}
 
-		if (const ULevel* Level = Actor->GetLevel(); Level && !Level->bIsVisible)
+	// Chunked: group items by the grid cell their centre is in.
+	const double ChunkSize = FMath::Max<double>(Settings->ChunkSize, 100.0);
+	const double ExpandDistance = ChunkSize * Settings->ChunkExpandDistance;
+
+	TMap<FIntVector, TArray<FViewportTarget>> Cells;
+	for (TActorIterator<AActor> It(World); It; ++It)
+	{
+		if (!IsIndexableActor(*It))
 			continue;
 
 		FViewportTarget Target;
-		Target.Actor = Actor;
-		Consider(Target);
+		Target.Actor = *It;
+
+		const FBox Bounds = Target.GetBounds();
+		if (IsInFrustum(Bounds))
+		{
+			Cells.FindOrAdd(GetCell(Bounds.GetCenter(), ChunkSize)).Add(Target);
+		}
 	}
+
+	for (const TPair<FIntVector, TArray<FViewportTarget>>& Pair : Cells)
+	{
+		const FIntVector& Cell = Pair.Key;
+		const TArray<FViewportTarget>& Items = Pair.Value;
+		const FBox CellBox = GetCellBox(Cell, ChunkSize);
+
+		// Near chunks, the opened chunk, and chunks with too few items to be worth grouping show their items.
+		const bool bNear = CellBox.ComputeSquaredDistanceToPoint(ViewOrigin) <= FMath::Square(ExpandDistance);
+		const bool bOpen = OpenChunk.IsSet() && OpenChunk.GetValue() == Cell;
+
+		if (bNear || bOpen || Items.Num() < Settings->ChunkMinItems)
+		{
+			for (const FViewportTarget& Item : Items)
+			{
+				ConsiderItem(Item);
+			}
+			continue;
+		}
+
+		// Far: one chunk target stands in for its items. Its bounds are the items' bounds clipped to the cell,
+		// so a large floor overlapping several cells doesn't stretch it.
+		FViewportTarget Chunk;
+		Chunk.bChunk = true;
+		Chunk.Cell = Cell;
+
+		for (const FViewportTarget& Item : Items)
+		{
+			Chunk.Members.Add(Item.Actor);
+
+			const FBox Clipped = Item.GetBounds().Overlap(CellBox);
+			Chunk.ChunkBounds += Clipped.IsValid ? Clipped : Item.GetBounds();
+		}
+
+		// No occlusion test: a group is worth showing while any of it may be in view.
+		const float Coverage = GetScreenCoverage(Chunk.ChunkBounds);
+		if (Coverage < Settings->MinScreenCoverage)
+			continue;
+
+		FCandidate& Candidate = OutCandidates.AddDefaulted_GetRef();
+		Candidate.Target = MoveTemp(Chunk);
+		Candidate.ScreenCoverage = Coverage;
+	}
+}
+
+bool FViewportTargetIndexer::IsIndexableActor(const AActor* Actor)
+{
+	if (!::IsValid(Actor) || Actor->IsA<AWorldSettings>())
+		return false;
+
+	if (Actor->IsHiddenEd() || !Actor->IsListedInSceneOutliner())
+		return false;
+
+	if (const ULevel* Level = Actor->GetLevel(); Level && !Level->bIsVisible)
+		return false;
+
+	return true;
+}
+
+bool FViewportTargetIndexer::IsVisibleGeometry(const UPrimitiveComponent* Component)
+{
+	if (!Component || !Component->IsRegistered() || !Component->IsVisible())
+		return false;
+
+	// Editor sprites and arrows (lights, Player Start, cameras), and collision / trigger shapes.
+	return !Component->IsEditorOnly() && !Component->IsVisualizationComponent() && !Component->IsA<UShapeComponent>();
+}
+
+FBox FViewportTargetIndexer::GetVisibleGeometryBounds(const AActor* Actor)
+{
+	FBox Bounds(ForceInit);
+
+	// Volumes (post process, nav mesh bounds, triggers...) only draw as editor wireframes.
+	if (!::IsValid(Actor) || Actor->IsA<AVolume>())
+		return Bounds;
+
+	Actor->ForEachComponent<UPrimitiveComponent>(/*bIncludeFromChildActors*/ true, [&Bounds](const UPrimitiveComponent* Component)
+		{
+			if (IsVisibleGeometry(Component))
+				Bounds += Component->Bounds.GetBox(); });
+
+	return Bounds;
 }

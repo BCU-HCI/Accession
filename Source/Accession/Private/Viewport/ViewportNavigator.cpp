@@ -3,6 +3,7 @@
 #include "Viewport/ViewportNavigator.h"
 #include "Viewport/AccessionViewportSettings.h"
 #include "AccessionLogging.h"
+#include "AccessionAnalytics.h"
 
 #include "Editor.h"
 #include "EditorViewportClient.h"
@@ -21,6 +22,7 @@
 #include "Framework/Docking/TabManager.h"
 #include "Widgets/Docking/SDockTab.h"
 #include "ScopedTransaction.h"
+#include "EngineUtils.h"
 
 namespace ViewportNavigatorConstants
 {
@@ -35,6 +37,10 @@ namespace ViewportNavigatorConstants
 	static const FLinearColor LabelBorder = FLinearColor::Gray;
 	static const FLinearColor LabelFocusedBorder(1.f, 0.75f, 0.f, 1.f);
 	static const FLinearColor LabelText = FLinearColor::White;
+
+	/** Chunk labels (Chunked navigation) use blue, so a group reads differently from a single item. */
+	static const FLinearColor ChunkLabelBackground(0.02f, 0.18f, 0.45f, 0.85f);
+	static const FLinearColor ChunkLabelBorder(0.35f, 0.75f, 1.f, 1.f);
 }
 
 // Lifetime
@@ -209,8 +215,9 @@ FEditorViewportClient* FAccessionViewportNavigator::GetCommandClient(FViewportSt
 
 	if (OutIndexer->Num() == 0)
 	{
-		OutIndexer->Refresh(Client);
+		OutIndexer->Refresh(Client, /*bFull*/ true);
 		OutState->bNeedsRefresh = false;
+		OutState->bFullRefresh = false;
 		OutState->LastRefreshTime = FPlatformTime::Seconds();
 	}
 
@@ -227,7 +234,7 @@ bool FAccessionViewportNavigator::FocusIndex(int32 Index)
 	if (!Client)
 		return false;
 
-	// Any numbered item can be focused, including ones seen earlier but out of view now.
+	// Any numbered item or chunk can be focused, including ones seen earlier but out of view now.
 	const FViewportTarget* Target = Indexer->Find(Index);
 	if (!Target)
 	{
@@ -235,14 +242,49 @@ bool FAccessionViewportNavigator::FocusIndex(int32 Index)
 		return false;
 	}
 
-	UE_LOG(LogAccession, Log, TEXT("ViewportNavigator: Focusing %d (%s)."), Index, *Target->GetLabel());
+	const UAccessionViewportSettings* Settings = GetDefault<UAccessionViewportSettings>();
+
+	// Recorded to the session analytics log, so study sessions show which navigation mode each command used.
+	const FString ModeName = StaticEnum<EAccessionNavigationMode>()->GetNameStringByValue(static_cast<int64>(Settings->NavigationMode));
+
+	OA_LOG(LogAccession, Log, TEXT("ViewportFocus"), TEXT("Mode=%s Index=%d Kind=%s Item=%s"),
+		*ModeName, Index, Target->IsChunk() ? TEXT("Chunk") : TEXT("Item"), *Target->GetLabel());
+
+	if (Target->IsChunk())
+	{
+		// Open the chunk: its items get their own numbers once the camera settles, however far away it is.
+		Indexer->SetOpenChunk(Target->Cell);
+
+		// Everything in the chunk is being framed, so none of it counts as blocking the view.
+		TArray<const AActor*> Members;
+		for (const TWeakObjectPtr<AActor>& Member : Target->Members)
+		{
+			if (const AActor* Actor = Member.Get())
+			{
+				Members.Add(Actor);
+			}
+		}
+
+		State->Camera.FocusOnBox(Client, Target->GetBounds(), Members, Settings->ChunkViewPitch);
+		State->FocusedIndex = Index;
+		State->bNeedsRefresh = true;
+		State->bFullRefresh = true;
+		Client->Invalidate();
+
+		return true;
+	}
+
+	// Keep the item's chunk open while focusing items in it, so its neighbours stay numbered individually.
+	if (Settings->NavigationMode == EAccessionNavigationMode::Chunked)
+	{
+		Indexer->SetOpenChunk(FViewportTargetIndexer::GetCell(
+			Target->GetBounds().GetCenter(), FMath::Max<double>(Settings->ChunkSize, 100.0)));
+	}
 
 	State->Camera.FocusOnBox(Client, Target->GetBounds(), { Target->Actor.Get() });
 	State->FocusedIndex = Index;
 	SelectTarget(Client, *Target);
 	Client->Invalidate();
-
-
 
 	return true;
 }
@@ -316,7 +358,12 @@ bool FAccessionViewportNavigator::Back()
 		return false;
 	}
 
+	// Leaving the chunk: it goes back to showing one chunk number once the camera is far enough away.
+	Indexer->SetOpenChunk(TOptional<FIntVector>());
+
 	State->FocusedIndex = INDEX_NONE;
+	State->bNeedsRefresh = true;
+	State->bFullRefresh = true;
 	return true;
 }
 
@@ -332,7 +379,7 @@ bool FAccessionViewportNavigator::Orbit(float YawDegrees, float PitchDegrees)
 	return true;
 }
 
-bool FAccessionViewportNavigator::FrameSelection()
+bool FAccessionViewportNavigator::FrameOverview()
 {
 	FViewportState* State;
 	FViewportTargetIndexer* Indexer;
@@ -340,24 +387,27 @@ bool FAccessionViewportNavigator::FrameSelection()
 	if (!Client)
 		return false;
 
-	FBox Bounds(ForceInit);
-	TArray<const AActor*> FramedActors;
+	const UAccessionViewportSettings* Settings = GetDefault<UAccessionViewportSettings>();
 
-	// The editor selection lives in the level world; only use it when this viewport shows that world.
-	if (GEditor && Client->GetWorld() == GEditor->GetEditorWorldContext().World())
+	// Everything that can be numbered, leaving out very large items (sky spheres, landscapes) that would dwarf the level.
+	FBox Bounds(ForceInit);
+	TArray<const AActor*> Actors;
+
+	for (TActorIterator<AActor> It(Client->GetWorld()); It; ++It)
 	{
-		for (FSelectionIterator It(*GEditor->GetSelectedActors()); It; ++It)
+		if (!FViewportTargetIndexer::IsIndexableActor(*It))
+			continue;
+
+		// Only what actually renders: actors with no visible geometry would stretch the view around empty space.
+		const FBox ActorBounds = FViewportTargetIndexer::GetVisibleGeometryBounds(*It);
+		if (ActorBounds.IsValid && ActorBounds.GetExtent().GetMax() <= Settings->MaxTargetExtent)
 		{
-			if (AActor* Actor = Cast<AActor>(*It))
-			{
-				FViewportTarget Target;
-				Target.Actor = Actor;
-				Bounds += Target.GetBounds();
-				FramedActors.Add(Actor);
-			}
+			Bounds += ActorBounds;
+			Actors.Add(*It);
 		}
 	}
 
+	// Asset editor previews have no Outliner actors: use what is numbered in view instead.
 	if (!Bounds.IsValid)
 	{
 		for (const int32 Index : Indexer->GetVisibleIndexes())
@@ -365,7 +415,7 @@ bool FAccessionViewportNavigator::FrameSelection()
 			if (const FViewportTarget* Target = Indexer->Find(Index))
 			{
 				Bounds += Target->GetBounds();
-				FramedActors.Add(Target->Actor.Get());
+				Actors.Add(Target->Actor.Get());
 			}
 		}
 	}
@@ -376,8 +426,18 @@ bool FAccessionViewportNavigator::FrameSelection()
 		return false;
 	}
 
-	State->Camera.FocusOnBox(Client, Bounds, FramedActors);
+	// Back to the outermost view: close any open chunk, so far chunks go back to one number each.
+	Indexer->SetOpenChunk(TOptional<FIntVector>());
+
+	const FString ModeName = StaticEnum<EAccessionNavigationMode>()->GetNameStringByValue(static_cast<int64>(Settings->NavigationMode));
+	OA_LOG(LogAccession, Log, TEXT("ViewportOverview"), TEXT("Mode=%s Items=%d"), *ModeName, Actors.Num());
+
+	// The pitch override marks this as a view of an area: it always reframes (never turn-only), and the fill-aware
+	// ranking picks the side that makes the level fill the screen (side-on for a side-scrolling level).
+	State->Camera.FocusOnBox(Client, Bounds, Actors, Settings->OverviewPitch);
 	State->FocusedIndex = INDEX_NONE;
+	State->bNeedsRefresh = true;
+	State->bFullRefresh = true;
 	return true;
 }
 
@@ -423,6 +483,7 @@ void FAccessionViewportNavigator::ResetIndexes()
 	FViewportState& State = GetOrAddState(Client);
 	State.FocusedIndex = INDEX_NONE;
 	State.bNeedsRefresh = true;
+	State.bFullRefresh = true;
 
 	UE_LOG(LogAccession, Display, TEXT("ViewportNavigator: Numbering Reset For %s."), *GetNameSafe(Client->GetWorld()));
 }
@@ -437,7 +498,24 @@ bool FAccessionViewportNavigator::Tick(float DeltaTime)
 	if (ResolveAccumulator >= ViewportNavigatorConstants::ResolveInterval)
 	{
 		ResolveAccumulator = 0.f;
-		SetLabelledClient(ResolveActiveViewportClient());
+
+		// Labels stay where they are while no viewport resolves (a graph, popup or other panel briefly has focus),
+		// and only move once the same new viewport is active at two checks in a row. Without this, a passing focus
+		// change hid the labels for one check and brought them back at the next, which read as flicker.
+		FEditorViewportClient* Resolved = ResolveActiveViewportClient();
+		if (!Resolved || Resolved == LabelledClient)
+		{
+			PendingLabelledClient = nullptr;
+		}
+		else if (Resolved == PendingLabelledClient)
+		{
+			PendingLabelledClient = nullptr;
+			SetLabelledClient(Resolved);
+		}
+		else
+		{
+			PendingLabelledClient = Resolved;
+		}
 	}
 
 	for (TPair<FEditorViewportClient*, TUniquePtr<FViewportState>>& Pair : States)
@@ -464,6 +542,7 @@ void FAccessionViewportNavigator::UpdateIndexing(FEditorViewportClient* Client, 
 		State.LastObservedPose = Pose;
 		State.LastMovedTime = Now;
 		State.bNeedsRefresh = true;
+		State.bFullRefresh = true;
 		return;
 	}
 
@@ -477,9 +556,10 @@ void FAccessionViewportNavigator::UpdateIndexing(FEditorViewportClient* Client, 
 	{
 		if (FViewportTargetIndexer* Indexer = GetIndexer(Client))
 		{
-			Indexer->Refresh(Client);
+			Indexer->Refresh(Client, State.bFullRefresh);
 		}
 		State.bNeedsRefresh = false;
+		State.bFullRefresh = false;
 		State.LastRefreshTime = Now;
 
 		if (bLabelsVisible)
@@ -511,6 +591,11 @@ void FAccessionViewportNavigator::PruneDeadClients()
 	{
 		LabelledClient = nullptr;
 	}
+
+	if (PendingLabelledClient && !IsClientAlive(PendingLabelledClient))
+	{
+		PendingLabelledClient = nullptr;
+	}
 }
 
 void FAccessionViewportNavigator::SetLabelledClient(FEditorViewportClient* NewClient)
@@ -526,9 +611,14 @@ void FAccessionViewportNavigator::SetLabelledClient(FEditorViewportClient* NewCl
 
 	LabelledClient = NewClient;
 
+	// Should be rare. If this repeats while nothing is happening, the active viewport is flipping.
+	UE_LOG(LogAccession, Log, TEXT("ViewportNavigator: Labels Moved To Viewport %p."), NewClient);
+
 	if (LabelledClient)
 	{
-		GetOrAddState(LabelledClient).bNeedsRefresh = true;
+		FViewportState& State = GetOrAddState(LabelledClient);
+		State.bNeedsRefresh = true;
+		State.bFullRefresh = true;
 		LabelledClient->Invalidate();
 	}
 }
@@ -608,13 +698,16 @@ void FAccessionViewportNavigator::DrawLabels(UCanvas* Canvas, APlayerController*
 		PlacedLabels.Add(FBox2D(BoxPos, BoxPos + BoxSize));
 
 		const bool bFocused = Index == State.FocusedIndex;
+		const bool bChunk = Target->IsChunk();
 
-		FCanvasTileItem Background(BoxPos, BoxSize, ViewportNavigatorConstants::LabelBackground);
+		FCanvasTileItem Background(BoxPos, BoxSize, bChunk ? ViewportNavigatorConstants::ChunkLabelBackground : ViewportNavigatorConstants::LabelBackground);
 		Background.BlendMode = SE_BLEND_Translucent;
 		Canvas->DrawItem(Background);
 
 		FCanvasBoxItem Border(BoxPos, BoxSize);
-		Border.SetColor(bFocused ? ViewportNavigatorConstants::LabelFocusedBorder : ViewportNavigatorConstants::LabelBorder);
+		Border.SetColor(bFocused ? ViewportNavigatorConstants::LabelFocusedBorder
+			: bChunk ? ViewportNavigatorConstants::ChunkLabelBorder
+			: ViewportNavigatorConstants::LabelBorder);
 		Border.LineThickness = (bFocused ? 3.f : 1.5f) * Scale;
 		Canvas->DrawItem(Border);
 

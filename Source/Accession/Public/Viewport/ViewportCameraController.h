@@ -53,8 +53,9 @@ public:
 	 * When line of sight is enabled, checks the item can actually be seen from there (raycasts against the Visibility channel),
 	 * and if something is in the way moves round to the nearest clear angle instead.
 	 * @param TargetActors The actors being framed; ignored by the line of sight traces so they never block themselves.
+	 * @param PitchOverride Pitch to view from instead of the steady eye level (Focus Pitch), e.g. to look down on an area.
 	 */
-	void FocusOnBox(FEditorViewportClient* Client, const FBox& Box, const TArray<const AActor*>& TargetActors = TArray<const AActor*>());
+	void FocusOnBox(FEditorViewportClient* Client, const FBox& Box, const TArray<const AActor*>& TargetActors = TArray<const AActor*>(), TOptional<float> PitchOverride = TOptional<float>());
 
 	/** Orbits around the point the camera is centred on, by the given degrees. Positive yaw orbits left, positive pitch orbits up. */
 	void Orbit(FEditorViewportClient* Client, float YawDegrees, float PitchDegrees);
@@ -76,16 +77,20 @@ private:
 	void PushHistory(const FViewportCameraPose& Pose);
 
 	/**
-	 * Searches for a framing of the box with a clear line of sight, trying orientations closest to Preferred first.
-	 * @return A fully clear framing; else the best partly clear one; else the camera pulled in front of the occluder; else DirectPose.
+	 * Searches for a framing of the item with a clear line of sight. Each view frames Points (the corners of the item's
+	 * visible parts) tightly and centred; views are ranked by how far they turn from Preferred, how far the camera moves
+	 * from CurrentLocation, and how much of the screen the item fills. Box is used for the line of sight checks.
+	 * @return The best ranked clear framing; else the best partly clear one; else the camera pulled in front of the occluder; else DirectPose.
 	 */
 	FViewportCameraPose FindClearFraming(
 		UWorld* World,
 		const FBox& Box,
+		const TArray<FVector>& Points,
 		const FRotator& Preferred,
 		const ViewportFraming::FLens& Lens,
 		const TArray<const AActor*>& TargetActors,
-		const FViewportCameraPose& DirectPose) const;
+		const FViewportCameraPose& DirectPose,
+		const FVector& CurrentLocation) const;
 
 	/** The pose the camera is at, or is heading towards if a transition is running. */
 	FViewportCameraPose GetIntendedPose(const FEditorViewportClient* Client) const;

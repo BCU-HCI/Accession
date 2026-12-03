@@ -62,8 +62,11 @@ public:
 	/** Orbits around the item in the centre of view. */
 	bool Orbit(float YawDegrees, float PitchDegrees);
 
-	/** Frames the selected actors, or every visible numbered item when nothing is selected. */
-	bool FrameSelection();
+	/**
+	 * Frames the whole level: the zoomed-out starting point for working inwards.
+	 * Closes any open chunk, so in Chunked mode far chunks show one number each again.
+	 */
+	bool FrameOverview();
 
 	/** Shows or hides the number labels. */
 	void ToggleLabels();
@@ -89,6 +92,9 @@ private:
 		double LastMovedTime = 0.0;
 		double LastRefreshTime = 0.0;
 		bool bNeedsRefresh = true;
+
+		/** The next refresh works out the visible set from scratch (camera moved, chunk opened or closed, labels moved here). */
+		bool bFullRefresh = true;
 
 		int32 FocusedIndex = INDEX_NONE;
 	};
@@ -120,6 +126,9 @@ private:
 
 	/** The viewport currently showing labels (the one voice commands act on). */
 	FEditorViewportClient* LabelledClient = nullptr;
+
+	/** A different viewport that became active at the last check; labels move there if it is still active at the next. */
+	FEditorViewportClient* PendingLabelledClient = nullptr;
 
 	bool bLabelsVisible = true;
 

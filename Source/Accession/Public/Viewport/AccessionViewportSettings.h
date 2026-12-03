@@ -7,6 +7,31 @@
 
 #include "AccessionViewportSettings.generated.h"
 
+
+
+/**
+ * How the 3D viewport is numbered for voice navigation. Selectable in settings for A/B comparison in studies;
+ * the active mode is written to the analytics log with every focus. Framing is the same in every mode.
+ */
+UENUM()
+enum class EAccessionNavigationMode : uint8
+{
+	/** Every item in view gets its own number. */
+	InView UMETA(DisplayName = "In-View Indexing"),
+
+	/**
+	 * The scene is divided into chunks (axis aligned grid cells). Far away, the items in a chunk share one chunk
+	 * number; focusing it goes to the chunk, and near chunks show their items' own numbers.
+	 */
+	Chunked UMETA(DisplayName = "Chunked"),
+};
+
+/**
+ * Per-user settings for voice driven 3D viewport navigation.
+ * Stored per user (EditorPerProjectUserSettings), as these are accessibility preferences, not project rules.
+ */
+
+
 /**
  * Per-user settings for voice driven 3D viewport navigation.
  * Stored per user (EditorPerProjectUserSettings), as these are accessibility preferences, not project rules.
@@ -18,6 +43,37 @@ class ACCESSION_API UAccessionViewportSettings : public UDeveloperSettings
 
 public:
 	virtual FName GetCategoryName() const override { return TEXT("Plugins"); }
+
+	// Navigation
+
+	/** How items in the viewport are numbered for "VIEW FOCUS", NEXT and PREVIOUS. */
+	UPROPERTY(config, EditAnywhere, Category = "Navigation")
+	EAccessionNavigationMode NavigationMode = EAccessionNavigationMode::InView;
+
+	/**
+	 * Pitch, in degrees, for "VIEW FRAME": the zoomed-out view of the whole level that navigation works inwards from.
+	 * Looking down shows the layout and spreads the numbers out; the side the camera views from is chosen to fill the screen.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "-89.0", ClampMax = "0.0"))
+	float OverviewPitch = -30.f;
+
+	/** Size, in world units (cm), of the chunks the scene is divided into. */
+	UPROPERTY(config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "100.0", EditCondition = "NavigationMode == EAccessionNavigationMode::Chunked", EditConditionHides))
+	float ChunkSize = 1000.f;
+
+	/** Chunks closer to the camera than this many chunk sizes show their items individually. */
+	UPROPERTY(config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "0.0", ClampMax = "10.0", EditCondition = "NavigationMode == EAccessionNavigationMode::Chunked", EditConditionHides))
+	float ChunkExpandDistance = 1.5f;
+
+	/** Chunks with fewer items than this show them individually, so a lone item is never hidden behind a chunk number. */
+	UPROPERTY(config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "1", ClampMax = "20", EditCondition = "NavigationMode == EAccessionNavigationMode::Chunked", EditConditionHides))
+	int32 ChunkMinItems = 2;
+
+	/** Pitch, in degrees, when focusing a chunk (negative looks down on it, to show its layout). */
+	UPROPERTY(config, EditAnywhere, Category = "Navigation", meta = (ClampMin = "-89.0", ClampMax = "0.0", EditCondition = "NavigationMode == EAccessionNavigationMode::Chunked", EditConditionHides))
+	float ChunkViewPitch = -45.f;
+
+
 
 	// Labels
 
@@ -63,6 +119,24 @@ public:
 	UPROPERTY(config, EditAnywhere, Category = "Camera", meta = (ClampMin = "1.0", ClampMax = "5.0"))
 	float FramingPadding = 1.3f;
 
+
+	/**
+	 * Turn to face an item without moving when, from where the camera already is, all of the item is in view with
+	 * nothing in the way, and it appears at least this fraction of the size the best framing would give (judged by
+	 * how much of the screen its outline covers, so a flat item seen edge-on counts as small).
+	 * Lower turns more often; 1 turns this off (the camera always moves to frame the item).
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Camera", meta = (ClampMin = "0.0", ClampMax = "1.0"))
+	float RotateOnlyMinSize = 0.5f;
+
+	/**
+	 * How strongly to prefer views where the item fills more of the screen (e.g. side-on to a long item) over
+	 * keeping close to the current direction and position. 0 keeps the current direction whenever the view is clear.
+	 */
+	UPROPERTY(config, EditAnywhere, Category = "Camera", meta = (ClampMin = "0.0", ClampMax = "3.0"))
+	float FramingFillPreference = 1.f;
+
+
 	/**
 	 * When focusing, raycast between the item and the planned camera position (both directions, Visibility channel),
 	 * and if something is in the way move round to the nearest clear angle, or in front of the blocker.
@@ -71,7 +145,7 @@ public:
 	bool bEnsureLineOfSight = true;
 
 	/** Also treat meshes without Visibility collision (e.g. foliage) as blocking, using their bounds. */
-	UPROPERTY(config, EditAnywhere, Category = "Camera", meta = (EditCondition = "bEnsureLineOfSight"))
+	UPROPERTY(config, EditAnywhere, Category = "Camera")
 	bool bMeshBoundsOcclusion = true;
 
 	/** Pitch, in degrees, a focus starts from (negative looks down). Keeps repeated focuses at a steady eye level. */

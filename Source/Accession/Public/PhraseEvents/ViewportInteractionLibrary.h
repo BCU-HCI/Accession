@@ -40,8 +40,8 @@ public:
 	/** VIEW BACK - Returns the camera to where it was before the last navigation step. */
 	void CameraBack(FParseRecord& Record);
 
-	/** VIEW FRAME - Frames the selected actors, or everything numbered when nothing is selected. */
-	void FrameSelection(FParseRecord& Record);
+	/** VIEW FRAME - Frames the whole level: the zoomed-out view to work inwards from. */
+	void FrameOverview(FParseRecord& Record);
 
 	/** VIEW ORBIT <direction> <degrees> - Orbits around the item in the centre of view. */
 	void OrbitViewport(FParseRecord& Record);
